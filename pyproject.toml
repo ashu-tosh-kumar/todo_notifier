@@ -40,7 +40,7 @@ name = ["tests", "sample_reports"]
 [tool.poetry]
 name = "todonotifier"
 version = "2.1.0"
-description = "Track TODO and FIXME comments with deadlines and owners. Overdue TODO reminders via CLI, CI, Slack, Teams and email."
+description = "Track TODO and FIXME comments with deadlines and owners. Overdue TODO reminders via CLI, pre-commit hook, GitHub Action, Slack, Teams and email."
 authors = ["Ashutosh <37182127+ashu-tosh-kumar@users.noreply.github.com>"]
 license = "MIT"
 readme = "README.md"
@@ -104,6 +104,12 @@ pdoc = ">=14.4,<16.0"
 pytest = "^8.1.1"
 twine = "^6.0.1"
 jsonschema = ">=4.18,<5"
+
+[tool.poetry.group.docs]
+optional = true
+
+[tool.poetry.group.docs.dependencies]
+mkdocs-material = ">=9.5,<10"
 
 [build-system]
 requires = ["poetry-core"]
