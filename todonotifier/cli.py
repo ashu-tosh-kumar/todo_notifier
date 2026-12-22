@@ -18,6 +18,7 @@ Results go to stdout (or to `--output`). Logs and errors go to stderr: warnings 
 import argparse
 import logging
 import os
+import re
 import sys
 import traceback
 from contextlib import contextmanager
@@ -41,7 +42,12 @@ from todonotifier.notifier import (
     NotifierConfigError,
     build_notifiers,
 )
-from todonotifier.results import ScanResult
+from todonotifier.results import (
+    AUTHOR_SOURCE_ANNOTATION,
+    DUE_SOURCE_EXPLICIT,
+    ScanResult,
+    TodoItem,
+)
 from todonotifier.scanner import ScanException, scan
 from todonotifier.settings_file import (
     DOT_FILE_NAME,
@@ -60,8 +66,8 @@ EXIT_FAIL_ON: int = 1
 EXIT_USAGE: int = 2
 EXIT_ERROR: int = 3
 
-README_URL: str = "https://github.com/ashu-tosh-kumar/todo_notifier#readme"
-NOTIFICATIONS_URL: str = "https://github.com/ashu-tosh-kumar/todo_notifier#notifications"
+DOCS_URL: str = "https://ashu-tosh-kumar.github.io/todo_notifier/"
+NOTIFICATIONS_URL: str = DOCS_URL + "notifications/"
 
 EXIT_CODES_HELP: str = """\
 exit codes:
@@ -70,7 +76,7 @@ exit codes:
   2  usage or config error (bad flag, bad config file, missing path, unknown --since ref, no notifier configured)
   3  unexpected runtime error, or a notification could not be delivered (add -v for the traceback)
 
-Results go to stdout (or --output), logs and errors to stderr. Docs: """ + README_URL
+Results go to stdout (or --output), logs and errors to stderr. Docs: """ + DOCS_URL
 
 _STARTER_HEADER: str = """\
 # todonotifier configuration. Docs: {url}
@@ -83,7 +89,7 @@ _STARTER_BODY: str = """\
 # paths = ["."]
 # File extensions without the dot. "common" covers py, js, ts, java, go, rb, rs, c, cpp, sh, sql, yaml, md and more.
 # extensions = "common"
-# Tags to look for: a list of words. The default is the four usual ones (see the README), so only set this to look for other words.
+# Tags to look for: a list of words. The default is the four usual ones (see the docs), so only set this to look for other words.
 # tags = ["MYTAG", "REVIEW"]
 # Match tags case insensitively.
 # ignore_case = false
@@ -93,7 +99,8 @@ _STARTER_BODY: str = """\
 # Fill authors and ages from git blame. An undated item turns "stale" this many days after it was added (0 turns this off).
 # use_git_blame = true
 # default_due_days = 90
-# When `todonotifier scan` exits with 1: "none", "expired" (a {{date}} has passed), "stale" (also default due dates) or "any".
+# When `todonotifier scan` exits with 1: "none", "expired" (a {{date}} has passed), "stale" (also default due dates), "any" or
+# "incomplete" (an item has no owner written in the comment, or no explicit {{date}}).
 # fail_on = "none"
 
 # Exclusions are added to the built-in ones.
@@ -200,6 +207,24 @@ def _comma_list(value: str) -> list[str]:
     return items
 
 
+_ENV_NAME_PATTERN: re.Pattern = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# Flag, notifier name in `build_notifiers`, and the key of its table that names the environment variable. The values of the variables are secrets
+_ENV_NOTIFIER_FLAGS: tuple[tuple[str, str, str], ...] = (
+    ("slack_webhook_env", "slack", "webhook_env"),
+    ("teams_webhook_env", "teams", "webhook_env"),
+    ("webhook_url_env", "webhook", "url_env"),
+)
+
+
+def _env_var_name(value: str) -> str:
+    """Argument type: the NAME of an environment variable. The error never repeats the value, in case a secret was pasted here by mistake"""
+    if not _ENV_NAME_PATTERN.match(value):
+        raise argparse.ArgumentTypeError("expected the NAME of an environment variable (for example TODO_SLACK_WEBHOOK), not its value")
+
+    return value
+
+
 def _add_common_options(parser: argparse.ArgumentParser) -> None:
     """Adds the options that scan, report and notify have in common"""
     scanning = parser.add_argument_group("what to scan")
@@ -212,11 +237,24 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     scanning.add_argument("--ignore-case", action="store_const", const=True, default=None, help="match tags case insensitively (todo, Todo)")
     scanning.add_argument("--no-require-comment", action="store_const", const=False, default=None, help="also report tags that are not in a comment")
     scanning.add_argument("--no-gitignore", action="store_const", const=False, default=None, help="also scan files that .gitignore excludes")
-    scanning.add_argument("--no-blame", action="store_const", const=False, default=None, help="do not run git blame (no authors, ages or default due dates)")
+    scanning.add_argument(
+        "--no-blame", dest="blame", action="store_const", const=False, default=None, help="do not run git blame (no authors, ages or default due dates)"
+    )
+    scanning.add_argument(
+        "--blame",
+        dest="blame",
+        action="store_const",
+        const=True,
+        default=None,
+        help="run git blame; the last of --blame and --no-blame on the command line wins",
+    )
     scanning.add_argument("--default-due-days", type=int, metavar="N", help="an undated TODO turns stale N days after it was added; 0 disables (default: 90)")
     scanning.add_argument("--since", metavar="GIT_REF", help="only report TODOs on lines added or changed since GIT_REF, e.g. HEAD~1 or origin/main")
     scanning.add_argument(
-        "--fail-on", choices=FAIL_ON_CHOICES, help="exit with 1 if such a TODO exists: expired (explicit date passed), stale (also default dates), any"
+        "--fail-on",
+        choices=FAIL_ON_CHOICES,
+        help="exit with 1 if such a TODO exists: expired (explicit date passed), stale (also default dates), any, "
+        "incomplete (no owner like @user or TODO(user), or no explicit {date})",
     )
 
     verbosity = parser.add_mutually_exclusive_group()
@@ -280,13 +318,20 @@ def build_parser() -> argparse.ArgumentParser:
     notify_parser = subparsers.add_parser(
         "notify",
         help="send the digest to the notifiers of the config file",
-        description="Scan, then send the result to every notifier in the [notify.<name>] tables of the config file (slack, teams, webhook, email). "
+        description="Scan, then send the result to every notifier in the [notify.<name>] tables of the config file (slack, teams, webhook, email) "
+        "and to those added with --slack-webhook-env, --teams-webhook-env and --webhook-url-env. "
         "All notifiers are tried; each failure is printed.",
         epilog=EXIT_CODES_HELP,
         formatter_class=raw,
     )
     _add_common_options(notify_parser)
     _add_output_options(notify_parser, None, "write the result to FILE instead of stdout (only with --format)")
+    env_group = notify_parser.add_argument_group(
+        "extra notifiers", "Add a notifier without a config file. Each flag takes the NAME of an environment variable that holds the secret URL."
+    )
+    env_group.add_argument("--slack-webhook-env", type=_env_var_name, metavar="NAME", help="also send to the Slack webhook URL in this variable")
+    env_group.add_argument("--teams-webhook-env", type=_env_var_name, metavar="NAME", help="also send to the Teams webhook URL in this variable")
+    env_group.add_argument("--webhook-url-env", type=_env_var_name, metavar="NAME", help="also POST the JSON digest to the URL in this variable")
     notify_parser.set_defaults(handler=_command_notify)
 
     init_parser = subparsers.add_parser(
@@ -357,6 +402,29 @@ def _plural(count: int, singular: str, plural: str) -> str:
     return singular if count == 1 else plural
 
 
+def _config_start(paths: list[str]) -> str:
+    """The path that config file discovery starts from
+
+    Normally the first PATH argument. But when files are named (pre-commit passes the staged files, relative to the repository root) and all paths
+    are inside the current directory, it is the current directory: the config of the repository applies to every file, whichever directory the
+    first one is in.
+    """
+    if not paths:
+        return "."
+
+    cwd: str = os.getcwd()
+    absolute: list[str] = [os.path.abspath(path) for path in paths]
+    try:
+        all_inside: bool = all(os.path.commonpath([cwd, path]) == cwd for path in absolute)
+    except ValueError:  # Windows: a path on another drive than the current directory has no common path with it, so it is outside
+        return paths[0]
+
+    if any(os.path.isfile(path) for path in absolute) and all_inside:
+        return cwd
+
+    return paths[0]
+
+
 def _load_project(args: argparse.Namespace) -> ProjectConfig:
     """Merges the flags with the config file and the defaults"""
     overrides: dict[str, Any] = {
@@ -365,12 +433,12 @@ def _load_project(args: argparse.Namespace) -> ProjectConfig:
         "ignore_case": args.ignore_case,
         "require_comment": args.no_require_comment,
         "respect_gitignore": args.no_gitignore,
-        "use_git_blame": args.no_blame,
+        "use_git_blame": args.blame,
         "default_due_days": args.default_due_days,
         "fail_on": args.fail_on,
         "paths": args.paths or None,
     }
-    return resolve_project_config(overrides, args.config, start=args.paths[0] if args.paths else ".")
+    return resolve_project_config(overrides, args.config, start=_config_start(args.paths))
 
 
 def _only_changed_lines(result: ScanResult, ref: str) -> ScanResult:
@@ -435,24 +503,41 @@ def _show_result(args: argparse.Namespace, result: ScanResult, today: date) -> N
         print(f"Wrote the {fmt} output to {args.output}", file=sys.stderr)
 
 
-def _fail_on_message(result: ScanResult, fail_on: str) -> Optional[str]:
-    """Explains why `--fail-on` is met, or returns None if it is not"""
+def _is_incomplete(item: TodoItem) -> bool:
+    """Whether a TODO lacks an owner written in the comment (`@user`, `TODO(user)`) or a date written in the comment. An owner found by git blame and a
+    default due date do not count: `--fail-on incomplete` asks for what the author wrote"""
+    return item.author_source != AUTHOR_SOURCE_ANNOTATION or item.due_source != DUE_SOURCE_EXPLICIT
+
+
+def fail_on_message(result: ScanResult, fail_on: str) -> Optional[str]:
+    """Explains why a `--fail-on` condition is met. Public so that integrations (the GitHub Action) apply exactly the rule of the command line
+
+    Args:
+        result (ScanResult): The result to check (already narrowed by `--since`, if that is used)
+        fail_on (str): One of `settings_file.FAIL_ON_CHOICES`; "none" is never met
+
+    Returns:
+        str | None: A short explanation such as "2 overdue TODOs (an explicit date has passed)", or None if the condition is not met
+    """
     overdue: int = len(result.overdue())
     stale: int = len(result.stale())
     total: int = len(result.items)
+    incomplete: int = sum(1 for item in result.items if _is_incomplete(item))
     if fail_on == "expired" and overdue:
         return f"{overdue} overdue {_plural(overdue, 'TODO', 'TODOs')} (an explicit date has passed)"
     if fail_on == "stale" and overdue + stale:
         return f"{overdue} overdue and {stale} stale {_plural(overdue + stale, 'TODO', 'TODOs')}"
     if fail_on == "any" and total:
         return f"{total} {_plural(total, 'TODO', 'TODOs')} found"
+    if fail_on == "incomplete" and incomplete:
+        return f"{incomplete} {_plural(incomplete, 'TODO', 'TODOs')} without an owner (@user or TODO(user)) or an explicit {{date}}"
 
     return None
 
 
 def _exit_code_for(result: ScanResult, fail_on: str) -> int:
     """`EXIT_FAIL_ON` (with a line on stderr saying why) if the `--fail-on` condition is met, else `EXIT_OK`"""
-    message: Optional[str] = _fail_on_message(result, fail_on)
+    message: Optional[str] = fail_on_message(result, fail_on)
     if message is None:
         return EXIT_OK
 
@@ -481,6 +566,7 @@ def _explain_no_notifiers(project: ProjectConfig) -> None:
         f"todonotifier: {reason}\n"
         f'Add a notifier table to your config, for example [tool.todonotifier.notify.slack] with webhook_env = "TODO_SLACK_WEBHOOK" '
         f"(or teams, webhook, email; in {DOT_FILE_NAME} drop the 'tool.todonotifier.' prefix).\n"
+        f"Or add one for this run: --slack-webhook-env NAME, --teams-webhook-env NAME or --webhook-url-env NAME (NAME is a variable that holds the URL).\n"
         f"Run 'todonotifier init' for a starter config. See {NOTIFICATIONS_URL}",
         file=sys.stderr,
     )
@@ -500,10 +586,26 @@ def _send(notifier: BaseNotifier, result: ScanResult, reports: list[tuple[str, s
     return None
 
 
+def _flag_notifiers(args: argparse.Namespace) -> list[BaseNotifier]:
+    """The notifiers of `--slack-webhook-env`, `--teams-webhook-env` and `--webhook-url-env`, on top of those of the config file
+
+    Each flag names an environment variable, and only that variable is read. A missing or empty one raises `NotifierConfigError`, which names the
+    variable and never shows a value.
+    """
+    notifiers: list[BaseNotifier] = []
+    for flag, name, key in _ENV_NOTIFIER_FLAGS:
+        variable: Optional[str] = getattr(args, flag)
+        if variable:
+            notifiers += build_notifiers({name: {key: variable}})
+
+    return notifiers
+
+
 def _command_notify(args: argparse.Namespace) -> int:
     """`notify`: scan, then try every configured notifier"""
     project: ProjectConfig = _load_project(args)
     notifiers: list[BaseNotifier] = build_notifiers(project.notify)
+    notifiers += _flag_notifiers(args)
     if not notifiers:
         _explain_no_notifiers(project)
         return EXIT_USAGE
@@ -553,7 +655,7 @@ def starter_config(pyproject: bool) -> str:
         str: TOML text that loads cleanly, with every option as a comment
     """
     prefix: str = "tool.todonotifier." if pyproject else ""
-    header: str = _STARTER_HEADER.format(url=README_URL) + ("[tool.todonotifier]\n" if pyproject else "")
+    header: str = _STARTER_HEADER.format(url=DOCS_URL) + ("[tool.todonotifier]\n" if pyproject else "")
     return header + _STARTER_BODY.format(prefix=prefix)
 
 
@@ -597,7 +699,7 @@ def _command_init(args: argparse.Namespace) -> int:
     except OSError as error:
         raise CliError(f"Cannot write the config file: {error.strerror or error}") from error
 
-    print("Next: run 'todonotifier scan .' to see your TODOs, and see the README to set up notifications: " + README_URL)
+    print("Next: run 'todonotifier scan .' to see your TODOs, and see the docs to set up notifications: " + NOTIFICATIONS_URL)
     return EXIT_OK
 
 

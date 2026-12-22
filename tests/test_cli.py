@@ -8,7 +8,7 @@ import runpy
 import shutil
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Any, Optional
 from unittest.mock import patch
 
@@ -22,9 +22,11 @@ from todonotifier.cli import (
     EXIT_OK,
     EXIT_USAGE,
     CliError,
+    _env_var_name,
     _exit_status,
     _use_color,
     _write_stdout,
+    fail_on_message,
     get_version,
     main,
     starter_config,
@@ -35,7 +37,7 @@ from todonotifier.notifier import (
     DigestNotifier,
     NotificationError,
 )
-from todonotifier.results import ScanResult
+from todonotifier.results import ScanResult, TodoItem
 from todonotifier.settings_file import load_config
 
 GIT_AVAILABLE = shutil.which("git") is not None
@@ -58,7 +60,7 @@ webhook_env = "TN_TEAMS"
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """No inherited git configuration, CI variables or color settings"""
-    for name in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_SHA", "NO_COLOR", "TN_SLACK", "TN_TEAMS", "TERM"):
+    for name in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_SHA", "NO_COLOR", "TN_SLACK", "TN_TEAMS", "TN_WEBHOOK", "TERM"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
@@ -497,6 +499,231 @@ class TestFailOn:
         assert (old_problem, since) == (EXIT_FAIL_ON, EXIT_OK)
 
 
+class TestFailOnIncomplete:
+    @pytest.mark.parametrize(
+        "line, complete",
+        [
+            ("# TODO {2999-01-01} @alice owner and date", True),
+            ("# TODO(alice) {2999-01-01} owner in the Google style", True),
+            ("# TODO(alice): {2999-01-01} with a colon", True),
+            ("# TODO {2999-01-01} date only", False),
+            ("# TODO @alice owner only", False),
+            ("# TODO(alice): owner only, Google style", False),
+            ("# TODO nothing at all", False),
+        ],
+    )
+    def test_an_item_needs_both_an_owner_annotation_and_an_explicit_date(self, capsys, project, line, complete):
+        write(project, "a.py", line + "\n")
+
+        code, _, err = run(capsys, "scan", ".", "--no-blame", "--fail-on", "incomplete")
+
+        assert code == (EXIT_OK if complete else EXIT_FAIL_ON)
+        assert err == ("" if complete else "todonotifier: --fail-on incomplete: 1 TODO without an owner (@user or TODO(user)) or an explicit {date}\n")
+
+    def test_the_message_counts_the_incomplete_items(self, capsys, project):
+        write(project, "a.py", "# TODO one\n# TODO {2999-01-01} @bob fine\n# TODO {2999-01-01} two\n")
+
+        code, _, err = run(capsys, "scan", ".", "--no-blame", "--fail-on", "incomplete")
+
+        assert code == EXIT_FAIL_ON
+        assert err.startswith("todonotifier: --fail-on incomplete: 2 TODOs without an owner")
+
+    def test_no_items_and_a_complete_item_pass(self, capsys, project):
+        write(project, "a.py", "x = 1\n")
+        write(project, "b.py", "# TODO {2999-01-01} @bob fine\n")
+
+        assert main(["scan", ".", "--no-blame", "--fail-on", "incomplete"]) == EXIT_OK
+
+    @needs_git
+    def test_an_owner_from_git_blame_and_a_default_date_do_not_count(self, capsys, repo):
+        code, _, err = run(capsys, "scan", "app.py", "--fail-on", "incomplete")
+
+        assert code == EXIT_FAIL_ON
+        # The first item has both in its comment. Blame knows Alice Anderson and the undated item gets a default date, but the comment has neither
+        assert "2 TODOs without an owner" in err
+
+    def test_it_can_come_from_the_config_file(self, capsys, project):
+        write(project, "pyproject.toml", '[tool.todonotifier]\nfail_on = "incomplete"\n')
+        write(project, "a.py", "# TODO no owner\n")
+
+        assert main(["scan", ".", "--no-blame"]) == EXIT_FAIL_ON
+        assert main(["scan", ".", "--no-blame", "--fail-on", "expired"]) == EXIT_OK
+
+    def test_the_help_and_the_starter_config_mention_it(self, capsys):
+        _, out, _ = run(capsys, "scan", "--help")
+
+        assert "incomplete" in out
+        assert "incomplete" in starter_config(pyproject=True)
+
+
+class TestBlameFlag:
+    @pytest.fixture
+    def captured(self, project, monkeypatch):
+        seen: dict = {}
+
+        def fake_scan(settings, today=None):
+            seen["use_git_blame"] = settings.use_git_blame
+            return ScanResult(root=str(project))
+
+        monkeypatch.setattr(cli, "scan", fake_scan)
+        return seen
+
+    @pytest.mark.parametrize(
+        "flags, expected",
+        [
+            ([], True),
+            (["--blame"], True),
+            (["--no-blame"], False),
+            (["--no-blame", "--blame"], True),
+            (["--blame", "--no-blame"], False),
+            (["--fail-on", "expired", "--no-blame", "--blame"], True),  # what pre-commit builds: entry, then the `args` of the consumer
+        ],
+    )
+    def test_the_last_of_blame_and_no_blame_wins(self, capsys, captured, flags, expected):
+        assert main(["scan", *flags]) == EXIT_OK
+
+        assert captured["use_git_blame"] is expected
+
+    def test_blame_beats_a_config_file_that_turns_it_off(self, capsys, project, captured):
+        write(project, "pyproject.toml", "[tool.todonotifier]\nuse_git_blame = false\n")
+
+        main(["scan"])
+        off = captured["use_git_blame"]
+        main(["scan", "--blame"])
+
+        assert (off, captured["use_git_blame"]) == (False, True)
+
+    def test_blame_is_listed_in_the_help(self, capsys):
+        _, out, _ = run(capsys, "scan", "--help")
+
+        assert "--blame" in out and "the last of --blame and --no-blame" in out
+
+    @needs_git
+    def test_blame_after_no_blame_fills_the_owner_from_git(self, capsys, repo):
+        _, without, _ = run(capsys, "scan", "app.py", "--no-blame", "--format", "json")
+        _, with_blame, _ = run(capsys, "scan", "app.py", "--no-blame", "--blame", "--format", "json")
+
+        assert {item["author_source"] for item in json.loads(without)["items"]} == {"annotation", "unknown"}
+        assert "git_blame" in {item["author_source"] for item in json.loads(with_blame)["items"]}
+
+
+class TestExplicitFiles:
+    """What pre-commit does: repo-relative staged files, from the root of the repository"""
+
+    @needs_git
+    def test_scanning_files_needs_one_ls_files_call_and_no_blame(self, capsys, project):
+        init_repo(project)
+        files = [write(project, f"src/f{number}.py", f"# TODO {{2020-01-01}} number {number}\n") for number in range(10)]
+        git(str(project), "add", "-A")
+        real_run = subprocess.run
+        calls = []
+
+        def spy(command, *args, **kwargs):
+            calls.append(command)
+            return real_run(command, *args, **kwargs)
+
+        with patch("todonotifier.git_meta.subprocess.run", side_effect=spy):
+            code, out, _ = run(capsys, "scan", *[os.path.relpath(path) for path in files], "--fail-on", "expired", "--no-blame")
+
+        assert code == EXIT_FAIL_ON
+        assert "10 TODOs" in out
+        assert sum(1 for command in calls if "ls-files" in command) == 1
+        assert sum(1 for command in calls if "blame" in command) == 0
+        assert len(calls) <= 4, calls  # rev-parse and ls-files for the files, and the repository root for the paths in the table
+
+    def test_the_config_of_the_repository_root_applies_to_files_in_subdirectories(self, capsys, project):
+        write(project, "pyproject.toml", '[tool.todonotifier]\ntags = ["NOTE"]\n')
+        write(project, "pkg/inner.py", "# NOTE a note\n# TODO not a tag here\n")
+        write(project, "pkg/pyproject.toml", '[tool.todonotifier]\ntags = ["TODO"]\n')
+
+        code, out, _ = run(capsys, "scan", "pkg/inner.py", "--no-blame", "--format", "json")
+
+        assert code == EXIT_OK
+        assert [item["tag"] for item in json.loads(out)["items"]] == ["NOTE"]
+
+    def test_a_directory_argument_still_finds_the_config_next_to_it(self, capsys, project):
+        write(project, "pyproject.toml", '[tool.todonotifier]\ntags = ["NOTE"]\n')
+        write(project, "pkg/inner.py", "# NOTE a note\n# TODO not a tag here\n")
+        write(project, "pkg/.todonotifier.toml", 'tags = ["TODO"]\n')
+
+        _, out, _ = run(capsys, "scan", "pkg", "--no-blame", "--format", "json")
+
+        assert [item["tag"] for item in json.loads(out)["items"]] == ["TODO"]
+
+    def test_files_outside_the_current_directory_use_the_config_of_the_first_file(self, capsys, project, tmp_path_factory, monkeypatch):
+        elsewhere = tmp_path_factory.mktemp("elsewhere")
+        write(elsewhere, ".todonotifier.toml", 'tags = ["NOTE"]\n')
+        outside = write(elsewhere, "x.py", "# NOTE a note\n# TODO not a tag here\n")
+        monkeypatch.chdir(project)
+
+        _, out, _ = run(capsys, "scan", outside, "--no-blame", "--format", "json")
+
+        assert [item["tag"] for item in json.loads(out)["items"]] == ["NOTE"]
+
+    def test_a_path_on_another_drive_is_outside_the_current_directory(self, capsys, project):
+        # On Windows os.path.commonpath raises ValueError for paths on different drives (here: whenever the current directory is compared with a path);
+        # that must not crash the scan
+        write(project, "a.py", "# TODO {2020-01-01} old\n")
+        real_commonpath = os.path.commonpath
+
+        def other_drive(paths):
+            if len(paths) == 2 and paths[0] == os.getcwd():  # the [current directory, path] form
+                raise ValueError("Paths don't have the same drive")
+            return real_commonpath(paths)
+
+        with patch("todonotifier.cli.os.path.commonpath", side_effect=other_drive):
+            assert cli._config_start(["a.py"]) == "a.py"
+            assert main(["scan", "a.py", "--no-blame", "--fail-on", "expired"]) == EXIT_FAIL_ON
+
+    def test_exclude_dirs_and_exclude_files_of_the_config_apply_to_named_files(self, capsys, project):
+        write(project, "pyproject.toml", '[tool.todonotifier.exclude_dirs]\nname = ["tests"]\n[tool.todonotifier.exclude_files]\nname = ["skip.py"]\n')
+        for path in ("tests/t.py", "tests/deep/d.py", "src/skip.py", "src/keep.py", "build/b.py"):
+            write(project, path, "# TODO {2020-01-01} old\n")
+
+        code, out, _ = run(capsys, "scan", "tests/t.py", "tests/deep/d.py", "src/skip.py", "src/keep.py", "build/b.py", "--no-blame", "--format", "json")
+
+        assert code == EXIT_OK
+        assert [item["file"] for item in json.loads(out)["items"]] == ["src/keep.py"]  # build is a built-in exclusion
+
+    def test_the_same_files_fail_when_the_config_does_not_exclude_them(self, capsys, project):
+        write(project, "tests/t.py", "# TODO {2020-01-01} old\n")
+
+        assert main(["scan", "tests/t.py", "--no-blame", "--fail-on", "expired"]) == EXIT_FAIL_ON
+
+    def test_a_directory_above_the_scan_root_is_not_an_exclusion(self, capsys, tmp_path, monkeypatch):
+        inside = tmp_path / "build" / "proj"
+        write(inside, "a.py", "# TODO {2020-01-01} old\n")
+        monkeypatch.chdir(inside)
+
+        assert main(["scan", "a.py", "--no-blame", "--fail-on", "expired"]) == EXIT_FAIL_ON
+
+    def test_unknown_extensions_and_binary_files_are_skipped_silently(self, capsys, project):
+        write(project, "notes.unknown", "TODO {2020-01-01} old\n")
+        write(project, "Makefile", "# TODO {2020-01-01} old\n")
+        (project / "image.png").write_bytes(b"\x89PNG\r\n\x00\x00 TODO {2020-01-01}")
+        (project / "blob.py").write_bytes(b"\x00\x01\x02 # TODO {2020-01-01} old\n")
+
+        code, out, err = run(capsys, "scan", "notes.unknown", "Makefile", "image.png", "blob.py", "--no-blame", "--fail-on", "expired")
+
+        assert code == EXIT_OK
+        assert err == ""
+        assert out.startswith("No files were scanned.") and out.count("\n") == 1  # one summary line, nothing else
+
+    def test_no_matching_files_is_a_quiet_success(self, capsys, project):
+        write(project, "tests/t.py", "# TODO {2020-01-01} old\n")
+        write(project, "pyproject.toml", '[tool.todonotifier.exclude_dirs]\nname = ["tests"]\n')
+
+        code, out, err = run(capsys, "scan", "tests/t.py", "--no-blame", "--fail-on", "expired")
+
+        assert (code, err) == (EXIT_OK, "")
+        assert out.startswith("No files were scanned.") and out.count("\n") == 1  # only the summary line
+
+    def test_no_files_at_all_is_not_the_pre_commit_case_but_scans_the_current_directory(self, capsys, project):
+        write(project, "a.py", "# TODO {2020-01-01} old\n")
+
+        assert main(["scan", "--no-blame", "--fail-on", "expired"]) == EXIT_FAIL_ON
+
+
 class TestFormats:
     def test_json_validates_against_the_schema(self, capsys, repo):
         code, out, _ = run(capsys, "scan", ".", "--format", "json")
@@ -916,7 +1143,7 @@ class TestNotify:
 
         assert code == EXIT_USAGE and out == ""
         assert "No notifiers are configured (there is no config file)" in err
-        assert "todonotifier init" in err and "#notifications" in err
+        assert "todonotifier init" in err and "ashu-tosh-kumar.github.io/todo_notifier/notifications" in err
 
     def test_with_a_config_without_notifiers_it_names_the_file(self, capsys, project):
         write(project, "pyproject.toml", "[tool.todonotifier]\n")
@@ -1250,7 +1477,172 @@ class TestInit:
         assert result["scanned_files"] == ["pyproject.toml" if pyproject else ".todonotifier.toml"]
 
     def test_the_starter_mentions_the_docs(self):
-        assert "github.com/ashu-tosh-kumar/todo_notifier" in starter_config(True)
+        assert "ashu-tosh-kumar.github.io/todo_notifier" in starter_config(True)
+
+
+class TestEnvNotifierFlags:
+    """`notify --slack-webhook-env NAME`, `--teams-webhook-env NAME` and `--webhook-url-env NAME`: notifiers from the environment, no config file needed"""
+
+    WEBHOOK_URL = "https://example.com/hooks/TOPSECRET"
+
+    @pytest.fixture
+    def posts(self, monkeypatch):
+        recorded = RecordedPosts()
+
+        def fake_post(url, payload, headers, label, sleep, timeout=10):
+            recorded.append((label, url, payload))
+
+        monkeypatch.setattr("todonotifier.notifier._post_json", fake_post)
+        return recorded
+
+    def test_the_flags_work_without_a_config_file(self, capsys, project, posts, monkeypatch):
+        write(project, "a.py", "# TODO {2020-01-01} @alice late\n")
+        monkeypatch.setenv("TN_SLACK", SLACK_URL)
+        monkeypatch.setenv("TN_TEAMS", TEAMS_URL)
+        monkeypatch.setenv("TN_WEBHOOK", self.WEBHOOK_URL)
+
+        code, out, err = run(
+            capsys, "notify", ".", "--no-blame", "--slack-webhook-env", "TN_SLACK", "--teams-webhook-env", "TN_TEAMS", "--webhook-url-env", "TN_WEBHOOK"
+        )
+
+        assert code == EXIT_OK and out == ""
+        assert [(label, url) for label, url, _ in posts] == [("Slack webhook", SLACK_URL), ("Teams webhook", TEAMS_URL), ("Webhook", self.WEBHOOK_URL)]
+        assert err.splitlines() == ["Notified SlackWebhookNotifier", "Notified TeamsWebhookNotifier", "Notified WebhookNotifier"]
+        assert "TOPSECRET" not in err
+
+    def test_they_add_to_the_notifiers_of_the_config_file(self, capsys, project, posts, monkeypatch):
+        write(project, "pyproject.toml", "[tool.todonotifier]\n" + NOTIFY_CONFIG)
+        write(project, "a.py", "# TODO x\n")
+        monkeypatch.setenv("TN_SLACK", SLACK_URL)
+        monkeypatch.setenv("TN_TEAMS", TEAMS_URL)
+        monkeypatch.setenv("TN_WEBHOOK", self.WEBHOOK_URL)
+
+        code, _, _ = run(capsys, "notify", ".", "--no-blame", "--webhook-url-env", "TN_WEBHOOK")
+
+        assert code == EXIT_OK
+        assert [label for label, _, _ in posts] == ["Slack webhook", "Teams webhook", "Webhook"]
+
+    def test_the_same_kind_in_the_config_and_on_the_command_line_sends_twice(self, capsys, project, posts, monkeypatch):
+        write(project, "pyproject.toml", "[tool.todonotifier]\n" + NOTIFY_CONFIG)
+        write(project, "a.py", "# TODO x\n")
+        monkeypatch.setenv("TN_SLACK", SLACK_URL)
+        monkeypatch.setenv("TN_TEAMS", TEAMS_URL)
+        monkeypatch.setenv("OTHER_SLACK", SLACK_URL + "2")
+
+        assert main(["notify", ".", "--no-blame", "--slack-webhook-env", "OTHER_SLACK"]) == EXIT_OK
+        assert [url for _, url, _ in posts] == [SLACK_URL, TEAMS_URL, SLACK_URL + "2"]
+
+    def test_only_the_named_variable_is_read(self, capsys, project, posts, monkeypatch):
+        write(project, "a.py", "# TODO x\n")
+        monkeypatch.setenv("TN_SLACK", SLACK_URL)
+        monkeypatch.setenv("TN_TEAMS", TEAMS_URL)
+
+        assert main(["notify", ".", "--no-blame", "--slack-webhook-env", "TN_SLACK"]) == EXIT_OK
+        assert [label for label, _, _ in posts] == ["Slack webhook"]
+
+    def test_a_missing_variable_is_a_usage_error_that_names_it(self, capsys, project, posts):
+        write(project, "a.py", "# TODO x\n")
+
+        code, _, err = run(capsys, "notify", ".", "--no-blame", "--slack-webhook-env", "TN_SLACK")
+
+        assert code == EXIT_USAGE
+        assert "TN_SLACK" in err and "not set or is empty" in err and not posts
+
+    def test_an_empty_variable_is_a_usage_error(self, capsys, project, posts, monkeypatch):
+        write(project, "a.py", "# TODO x\n")
+        monkeypatch.setenv("TN_SLACK", "")
+
+        code, _, err = run(capsys, "notify", ".", "--no-blame", "--slack-webhook-env", "TN_SLACK")
+
+        assert code == EXIT_USAGE and "TN_SLACK" in err
+
+    def test_a_value_where_a_name_is_expected_is_rejected_without_echoing_it(self, capsys, project):
+        write(project, "a.py", "# TODO x\n")
+
+        code, out, err = run(capsys, "notify", ".", "--slack-webhook-env", SLACK_URL)
+
+        assert code == EXIT_USAGE and out == ""
+        assert "NAME of an environment variable" in err and "TOPSECRET" not in err
+
+    def test_an_invalid_url_in_the_variable_does_not_leak(self, capsys, project, posts, monkeypatch):
+        write(project, "a.py", "# TODO x\n")
+        monkeypatch.setenv("TN_SLACK", "http://insecure.example.com/TOPSECRET")
+
+        code, _, err = run(capsys, "notify", ".", "--no-blame", "--slack-webhook-env", "TN_SLACK")
+
+        assert code == EXIT_USAGE and "TOPSECRET" not in err
+
+    def test_a_failed_delivery_returns_3_and_the_fail_on_flag_still_applies(self, capsys, project, monkeypatch):
+        write(project, "a.py", "# TODO {2020-01-01} late\n")
+        monkeypatch.setenv("TN_SLACK", SLACK_URL)
+
+        def failing_post(url, payload, headers, label, sleep, timeout=10):
+            raise NotificationError("Slack webhook POST failed with HTTP 500 (attempt 3/3)")
+
+        monkeypatch.setattr("todonotifier.notifier._post_json", failing_post)
+
+        assert main(["notify", ".", "--no-blame", "--slack-webhook-env", "TN_SLACK"]) == EXIT_ERROR
+        assert main(["notify", ".", "--no-blame", "--slack-webhook-env", "TN_SLACK", "--fail-on", "expired"]) == EXIT_FAIL_ON
+
+    def test_the_hint_without_notifiers_mentions_the_flags(self, capsys, project):
+        write(project, "a.py", "# TODO x\n")
+
+        _, _, err = run(capsys, "notify", ".")
+
+        assert "--slack-webhook-env NAME" in err
+
+    def test_the_help_lists_the_flags(self, capsys):
+        _, out, _ = run(capsys, "notify", "--help")
+
+        assert "--slack-webhook-env" in out and "--teams-webhook-env" in out and "--webhook-url-env" in out
+
+    @pytest.mark.parametrize("name", ["TN_SLACK", "_x", "a1"])
+    def test_env_var_name_accepts_variable_names(self, name):
+        assert _env_var_name(name) == name
+
+    @pytest.mark.parametrize("name", ["", "1ABC", "has space", "https://x.example/y", "a-b"])
+    def test_env_var_name_rejects_everything_else(self, name):
+        with pytest.raises(cli.argparse.ArgumentTypeError) as error:
+            _env_var_name(name)
+        assert name not in str(error.value) or name == ""
+
+
+class TestFailOnMessage:
+    """`fail_on_message` is public: the GitHub Action applies the rule of the command line with it"""
+
+    @staticmethod
+    def make_result(*sources: tuple) -> ScanResult:
+        today = date(2026, 6, 1)
+        items = []
+        for number, (due_date, due_source, author_source) in enumerate(sources, start=1):
+            item = TodoItem(
+                file="a.py", line=number, tag="TODO", message="m", author="alice", author_source=author_source, due_date=due_date, due_source=due_source
+            )
+            item.refresh_status(today)
+            items.append(item)
+        return ScanResult(items=items, scanned_files=["a.py"], root="/r", generated_at=datetime(2026, 6, 1, 12, tzinfo=timezone.utc))
+
+    def test_none_is_never_met(self):
+        result = self.make_result((date(2020, 1, 1), "explicit", "annotation"))
+
+        assert fail_on_message(result, "none") is None
+
+    def test_expired_counts_explicit_dates_only(self):
+        assert "1 overdue TODO " in fail_on_message(self.make_result((date(2020, 1, 1), "explicit", "annotation")), "expired")
+        assert fail_on_message(self.make_result((date(2020, 1, 1), "default", "annotation")), "expired") is None
+
+    def test_stale_adds_default_dates(self):
+        message = fail_on_message(self.make_result((date(2020, 1, 1), "default", "annotation"), (date(2020, 1, 1), "explicit", "annotation")), "stale")
+
+        assert message == "1 overdue and 1 stale TODOs"
+
+    def test_any_and_incomplete(self):
+        result = self.make_result((None, "none", "git_blame"))
+
+        assert fail_on_message(result, "any") == "1 TODO found"
+        assert "1 TODO without an owner" in fail_on_message(result, "incomplete")
+        assert fail_on_message(self.make_result((date(2030, 1, 1), "explicit", "annotation")), "incomplete") is None
+        assert fail_on_message(ScanResult(), "any") is None
 
 
 def test_cli_error_is_a_plain_exception():
