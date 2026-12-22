@@ -89,20 +89,20 @@ todonotifier = "todonotifier.cli:main"
 [tool.poetry.dependencies]
 python = "^3.10"
 gitpython = "^3.1.0"
-python-dateutil = "^2.8.2"
+python-dateutil = "^3.0.0"
 jinja2 = "^3.1.0"
 tomli = { version = "^2.0", python = "<3.11" }
 
 
 [tool.poetry.group.dev.dependencies]
-pre-commit = ">=3.6.2,<5.0.0"
+pre-commit = ">=4.6.2,<5.0.0"
 black = ">=26.10.1"
 flake8 = "^7.0.0"
-isort = ">=5.13.2,<7.0.0"
+isort = ">=9.0.2,<10.0.0"
 coverage = "^7.4.4"
-pdoc = ">=14.4,<16.0"
-pytest = "^9.0.3"
-twine = "^6.0.1"
+pdoc = ">=16.0.0,<17.0"
+pytest = "^9.2.0"
+twine = "^7.0.0"
 jsonschema = ">=4.18,<5"
 
 [tool.poetry.group.docs]
